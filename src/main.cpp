@@ -8,6 +8,7 @@
 #include <sstream>
 #include "unique_fd.hpp"
 #include "net.hpp"
+#include "deepseek.hpp"
 #include <vector>
 #include <cstdio>
 #include <iostream>
@@ -24,6 +25,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <algorithm>
+#include <utility>
 #include <poll.h>
 
 struct ProxyConfig
@@ -137,7 +140,8 @@ bool proxy_to_backend(int client_fd,
                       const Backend& backend_config,
                       const std::string& method,
                       const std::string& backend_target,
-                      bool& response_started)
+                      bool& response_started,
+                      std::string_view request_body = {})
 {
     response_started = false;
 
@@ -167,8 +171,15 @@ bool proxy_to_backend(int client_fd,
     backend_request += ":";
     backend_request += std::to_string(backend_config.port);
     backend_request += "\r\n";
+    if (!request_body.empty()) {
+        backend_request += "Content-Type: application/json\r\n";
+        backend_request += "Content-Length: ";
+        backend_request += std::to_string(request_body.size());
+        backend_request += "\r\n";
+    }
     backend_request += "Connection: close\r\n";
     backend_request += "\r\n";
+    backend_request += request_body;
 
     if (!send_all(backend_fd,
                   backend_request.data(),
@@ -208,7 +219,8 @@ bool proxy_to_backend(int client_fd,
     }
 }
 
-void serve_clients(int listen_fd, const std::vector<Backend>& backends);
+void serve_clients(int listen_fd, const std::vector<Backend>& backends,
+                   const DeepSeek& deepseek);
 
 int main(int argc, char* argv[])
 {
@@ -218,6 +230,11 @@ int main(int argc, char* argv[])
                   << " <listen-port> <workers> <backend-port> [backend-port...]\n"
                   << "Ports: 1-65535; workers: 1-64. "
                   << "Backend ports must differ from the listen port.\n";
+        return 1;
+    }
+
+    DeepSeek deepseek;
+    if (!deepseek.configure()) {
         return 1;
     }
 
@@ -250,7 +267,8 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    std::cout << "Listening on 127.0.0.1:" << config.listen_port << '\n';
+    std::cout << "Listening on 127.0.0.1:" << config.listen_port
+              << " (chat: " << (deepseek.enabled() ? "deepseek" : "mock") << ")\n";
 
     sigset_t stop_signals;
     ::sigemptyset(&stop_signals);
@@ -269,7 +287,7 @@ int main(int argc, char* argv[])
     for (unsigned i = 0; i < config.worker_count; ++i) {
         try {
             workers.emplace_back(serve_clients, listen_fd,
-                                std::cref(config.backends));
+                                std::cref(config.backends), std::cref(deepseek));
         } catch (const std::system_error& error) {
             std::cerr << "Could not start worker: " << error.what() << '\n';
             break;
@@ -309,58 +327,179 @@ enum class HeaderRead
     failed
 };
 
-HeaderRead read_request_headers(int client_fd, std::string& request)
-{
-    using Clock = std::chrono::steady_clock;
-    const auto deadline = Clock::now() + std::chrono::seconds(3);
-    char buffer[1024];
+using RequestClock = std::chrono::steady_clock;
 
+ssize_t recv_before(int fd, char* buffer, std::size_t size,
+                    RequestClock::time_point deadline)
+{
     while (true) {
-        const auto now = Clock::now();
+        const auto now = RequestClock::now();
         if (now >= deadline) {
-            return HeaderRead::timeout;
+            errno = ETIMEDOUT;
+            return -1;
         }
 
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - now);
-        pollfd event{client_fd, POLLIN, 0};
+        pollfd event{fd, POLLIN, 0};
         const int ready = ::poll(&event, 1, static_cast<int>(remaining.count()));
-
         if (ready == -1) {
             if (errno == EINTR) {
                 continue;
             }
-            std::perror("poll client");
-            return HeaderRead::failed;
+            return -1;
         }
-        if (ready == 0 || Clock::now() >= deadline) {
-            return HeaderRead::timeout;
-        }
-
-        const ssize_t received =
-            ::recv(client_fd, buffer, sizeof(buffer), MSG_DONTWAIT);
-        if (received == -1) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                continue;
-            }
-            std::perror("recv client");
-            return HeaderRead::failed;
-        }
-        if (received == 0) {
-            return HeaderRead::failed;
+        if (ready == 0 || RequestClock::now() >= deadline) {
+            errno = ETIMEDOUT;
+            return -1;
         }
 
-        request.append(buffer, static_cast<std::size_t>(received));
-        if (request.size() > 8192) {
-            std::cerr << "Request data too large\n";
+        const ssize_t count = ::recv(fd, buffer, size, MSG_DONTWAIT);
+        if (count == -1 &&
+            (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        }
+        return count;
+    }
+}
+
+HeaderRead read_request_headers(int client_fd, std::string& request)
+{
+    constexpr std::size_t max_headers = 8192;
+    const auto deadline = RequestClock::now() + std::chrono::seconds(3);
+    char buffer[1024];
+
+    while (true) {
+        const ssize_t count = recv_before(client_fd, buffer, sizeof(buffer), deadline);
+        if (count == -1) {
+            return errno == ETIMEDOUT ? HeaderRead::timeout : HeaderRead::failed;
+        }
+        if (count == 0) {
             return HeaderRead::failed;
         }
-        if (request.find("\r\n\r\n") != std::string::npos) {
-            return HeaderRead::complete;
+
+        request.append(buffer, static_cast<std::size_t>(count));
+        const auto end = request.find("\r\n\r\n");
+        if (end != std::string::npos) {
+            return end + 4 <= max_headers ? HeaderRead::complete : HeaderRead::failed;
+        }
+        if (request.size() >= max_headers) {
+            return HeaderRead::failed;
         }
     }
 }
-void serve_clients(int listen_fd, const std::vector<Backend>& backends)
+
+std::string_view trim_ows(std::string_view value)
+{
+    const auto first = value.find_first_not_of(" \t");
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return value.substr(first, value.find_last_not_of(" \t") - first + 1);
+}
+
+std::string ascii_lower(std::string_view text)
+{
+    std::string lower(text);
+    for (char& c : lower) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c + ('a' - 'A'));
+        }
+    }
+    return lower;
+}
+
+struct ChatRequest
+{
+    std::string body;
+    std::string error_status;
+};
+
+ChatRequest read_chat_request(int client_fd, std::string_view request)
+{
+    constexpr std::size_t max_body = 64 * 1024;
+    constexpr std::string_view field_chars =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_\x60|~";
+    const auto end = request.find("\r\n\r\n");
+    std::size_t cursor = request.find("\r\n") + 2;
+    std::size_t body_size = 0;
+    bool has_length = false;
+    std::string_view content_type;
+    bool has_content_type = false;
+
+    while (cursor < end) {
+        const auto next = request.find("\r\n", cursor);
+        const auto line = request.substr(cursor, next - cursor);
+        const auto colon = line.find(':');
+        const auto name = line.substr(0, colon);
+        if (colon == std::string_view::npos || name.empty() ||
+            name.find_first_not_of(field_chars) != std::string_view::npos) {
+            return {{}, "400 Bad Request"};
+        }
+        const auto field = ascii_lower(name);
+        const auto value = trim_ows(line.substr(colon + 1));
+        if (field == "transfer-encoding") {
+            return {{}, "400 Bad Request"};
+        }
+        if (field == "expect") {
+            return {{}, "417 Expectation Failed"};
+        }
+        if (field == "content-length") {
+            if (has_length || value.empty()) {
+                return {{}, "400 Bad Request"};
+            }
+            const char* last = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), last, body_size);
+            if (parsed.ptr != last || parsed.ec == std::errc::invalid_argument) {
+                return {{}, "400 Bad Request"};
+            }
+            if (parsed.ec == std::errc::result_out_of_range || body_size > max_body) {
+                return {{}, "413 Content Too Large"};
+            }
+            has_length = true;
+        } else if (field == "content-type") {
+            if (has_content_type) {
+                return {{}, "400 Bad Request"};
+            }
+            has_content_type = true;
+            content_type = trim_ows(value.substr(0, value.find(';')));
+        }
+        cursor = next + 2;
+    }
+
+    if (!has_length) {
+        return {{}, "411 Length Required"};
+    }
+    if (body_size == 0) {
+        return {{}, "400 Bad Request"};
+    }
+    if (ascii_lower(content_type) != "application/json") {
+        return {{}, "415 Unsupported Media Type"};
+    }
+
+    std::string body(request.substr(end + 4));
+    if (body.size() > body_size) {
+        return {{}, "400 Bad Request"};
+    }
+
+    // Bytes received together with the headers are already in body.
+    const auto deadline = RequestClock::now() + std::chrono::seconds(3);
+    char buffer[4096];
+    while (body.size() < body_size) {
+        const auto size = std::min(sizeof(buffer), body_size - body.size());
+        const ssize_t count = recv_before(client_fd, buffer, size, deadline);
+        if (count < 0) {
+            return {{}, errno == ETIMEDOUT ? "408 Request Timeout" : "400 Bad Request"};
+        }
+        if (count == 0) {
+            return {{}, "400 Bad Request"};
+        }
+        body.append(buffer, static_cast<std::size_t>(count));
+    }
+    return {std::move(body), {}};
+}
+void serve_clients(int listen_fd, const std::vector<Backend>& backends,
+                   const DeepSeek& deepseek)
 {
     while (!stopping.load()) {
         std::cout << "Waiting for a client..." << std::endl;
@@ -397,9 +536,6 @@ void serve_clients(int listen_fd, const std::vector<Backend>& backends)
         }
 
         if (result == HeaderRead::complete) {
-            std::cout << "Received request:\n"
-                      << request << std::endl;
-
             // 取出请求的第一行，不包含行末的 \r\n
             const std::size_t line_end = request.find("\r\n");
             const std::string request_line = request.substr(0, line_end);
@@ -425,6 +561,40 @@ void serve_clients(int listen_fd, const std::vector<Backend>& backends)
             } else if (version != "HTTP/1.1") {
                 status = "505 HTTP Version Not Supported";
                 body = "only HTTP/1.1 is supported\n";
+            } else if (target == "/v1/chat/completions") {
+                if (method != "POST") {
+                    status = "405 Method Not Allowed";
+                    body = "use POST\n";
+                    extra_headers = "Allow: POST\r\n";
+                } else {
+                    const ChatRequest chat = read_chat_request(client_fd, request);
+                    if (!chat.error_status.empty()) {
+                        status = chat.error_status;
+                        body = "invalid or incomplete chat request\n";
+                    } else if (deepseek.enabled()) {
+                        const auto result = deepseek.relay(client_fd, chat.body);
+                        if (result == ChatRelay::handled) {
+                            continue;
+                        }
+                        const bool timed_out = result == ChatRelay::timeout;
+                        status = timed_out ? "504 Gateway Timeout" : "502 Bad Gateway";
+                        body = timed_out
+                            ? R"({"error":{"message":"DeepSeek upstream timed out"}})"
+                            : R"({"error":{"message":"DeepSeek upstream unavailable"}})";
+                        content_type = "application/json";
+                    } else {
+                        bool response_started = false;
+                        // Chat operations are sent once rather than replayed on failure.
+                        const bool ok = proxy_to_backend(
+                            client_fd, backends.front(), "POST", "/chat/completions",
+                            response_started, chat.body);
+                        if (ok || response_started) {
+                            continue;
+                        }
+                        status = "502 Bad Gateway";
+                        body = "chat backend unavailable\n";
+                    }
+                }
             } else if (method != "GET" && method != "HEAD") {
                 status = "405 Method Not Allowed";
                 body = "method not allowed\n";

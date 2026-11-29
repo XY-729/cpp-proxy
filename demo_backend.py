@@ -8,6 +8,52 @@ from urllib.parse import parse_qs
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/chat/completions":
+            self.reply_json(404, {"error": {"message": "Route not found"}})
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 64 * 1024:
+                raise ValueError
+            request = json.loads(self.rfile.read(length))
+            if not isinstance(request, dict):
+                raise ValueError
+            model = request.get("model")
+            messages = request.get("messages")
+            if not isinstance(model, str) or not model or not isinstance(messages, list) or not messages:
+                raise ValueError
+            if request.get("stream", False) is not False:
+                self.reply_json(400, {"error": {"message": "The local mock supports stream=false"}})
+                return
+            message = messages[-1]
+            if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            self.reply_json(400, {"error": {"message": "Expected model and messages with text content"}})
+            return
+
+        self.reply_json(200, {
+            "id": "chatcmpl-local-mock",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Mock: " + message["content"]},
+                "finish_reason": "stop",
+            }],
+        })
+
+    def reply_json(self, status, result):
+        body = json.dumps(result).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def send_head(self):
         path, _, query = self.path.partition("?")
         if path != "/api/add":
