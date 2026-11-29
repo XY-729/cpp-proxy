@@ -6,6 +6,7 @@ import os
 import select
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -106,7 +107,7 @@ def metrics(port):
     status, body = request(port, "/metrics")
     require(status == 200, f"/metrics returned HTTP {status}")
     lines = (line for line in body.decode().splitlines() if not line.startswith("#"))
-    return {name: int(value) for name, value in (line.split() for line in lines)}
+    return {name: float(value) for name, value in (line.split() for line in lines)}
 
 
 def expect_sum(status, body, backend):
@@ -207,6 +208,8 @@ def check_deepseek_https(stack, logs):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     finish_stream = threading.Event()
+    cancel_started = threading.Event()
+    release_cancel = threading.Event()
     first_event = b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
     last_event = b"data: [DONE]\n\n"
 
@@ -220,6 +223,10 @@ def check_deepseek_https(stack, logs):
 
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             message = payload["messages"][0]["content"]
+            if message == "wait for cancellation":
+                cancel_started.set()
+                release_cancel.wait(10)
+                return
             if payload["stream"]:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -263,6 +270,7 @@ def check_deepseek_https(stack, logs):
     thread.start()
     stack.callback(listener.shutdown)
     stack.callback(finish_stream.set)
+    stack.callback(release_cancel.set)
 
     front, untrusted, unused_backend = choose_ports(3)
     tunnel = f"http://127.0.0.1:{listener.server_port}"
@@ -300,6 +308,50 @@ def check_deepseek_https(stack, logs):
     else:
         raise RuntimeError("A truncated upstream response must remain incomplete")
     print("PASS  A broken upstream response ends without a success terminator")
+
+    # A write-half close still permits the client to receive a response.
+    payload = chat_payload("half closed")
+    with socket.create_connection(("127.0.0.1", front), timeout=3) as sock:
+        sock.sendall(
+            f"POST {CHAT_PATH} HTTP/1.1\r\nHost: localhost\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n"
+            .encode() + payload
+        )
+        sock.shutdown(socket.SHUT_WR)
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            require(response.status == 200 and json.loads(response.read()) == {"message": "half closed"},
+                    "A downstream half-close should still get the upstream response")
+
+    conn = http.client.HTTPConnection("127.0.0.1", front, timeout=3)
+    try:
+        conn.request("POST", CHAT_PATH, body=chat_payload("wait for cancellation"), headers=headers)
+        require(cancel_started.wait(3), "The cancellation fixture did not receive the request")
+        require(metrics(front)["cpp_proxy_deepseek_in_flight"] == 1, "Expected one active DeepSeek request")
+        # Use an abortive close so TCP reports a reset while the upstream is idle.
+        conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    finally:
+        conn.close()
+
+    expected = {
+        'cpp_proxy_deepseek_requests_total{outcome="success"}': 3,
+        'cpp_proxy_deepseek_requests_total{outcome="upstream_4xx"}': 1,
+        'cpp_proxy_deepseek_requests_total{outcome="interrupted"}': 1,
+        'cpp_proxy_deepseek_requests_total{outcome="downstream_error"}': 1,
+        "cpp_proxy_deepseek_in_flight": 0,
+        "cpp_proxy_deepseek_duration_seconds_count": 6,
+        "cpp_proxy_deepseek_first_body_byte_seconds_count": 5,
+    }
+    deadline = time.monotonic() + 5
+    while True:
+        samples = metrics(front)
+        if all(samples.get(name) == value for name, value in expected.items()):
+            break
+        require(time.monotonic() < deadline, f"Unexpected metrics after cancellation: {samples}")
+        time.sleep(0.05)
+    require(samples["cpp_proxy_deepseek_duration_seconds_sum"] >=
+            samples["cpp_proxy_deepseek_first_body_byte_seconds_sum"] > 0, "Invalid duration metrics")
+    print("PASS  Half-close permits replies; TCP reset cancels an idle request and updates metrics")
 
 
 def check_graceful_shutdown(stack, logs):

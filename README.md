@@ -96,13 +96,24 @@ curl -sS 'http://127.0.0.1:8080/proxy/api/add?a=7&b=5'
 | `cpp_proxy_backend_attempts_total` | `/proxy` 后端尝试次数，包含重试 |
 | `cpp_proxy_proxy_502_total` | `/proxy` 因所有尝试失败而自行生成的 `502` 次数 |
 
+### DeepSeek 聊天指标
+
+| 指标 | 含义 |
+| --- | --- |
+| `cpp_proxy_deepseek_in_flight` | 网关正在处理的真实模式聊天请求数 |
+| `cpp_proxy_deepseek_requests_total{outcome="..."}` | 按结果累计请求，区分成功、上游 4xx / 5xx、连接错误、超时、响应中断和客户端连接错误等 |
+| `cpp_proxy_deepseek_duration_seconds` | 真实模式请求的耗时总和与样本数，从发起转发到完成 |
+| `cpp_proxy_deepseek_first_body_byte_seconds` | 收到上游首个响应体字节的耗时总和与样本数，也统计上游错误响应。可用 `_sum / _count` 求平均值 |
+
+客户端 TCP 连接报错或发送响应失败时，网关会中止当前上游传输。对仍可接收响应的写半关闭，网关继续转发。部分正常关闭只有在网关下一次写入时才能发现。
+
 ## 自动验证
 
 ```bash
 python3 tests/verify.py
 ```
 
-脚本使用临时回环端口，无需 API 密钥或 DeepSeek 网络连接。覆盖 GET/HEAD 轮询与故障切换、优雅退出、分段发送的 UTF-8 请求体、TLS 证书校验、上游 `429` 透传，以及上游结束前客户端即可读到第一条 SSE。突然中断的响应在客户端保持未完成状态。成功时显示 `PASS  Integration verification complete`。
+脚本使用临时回环端口，无需 API 密钥或 DeepSeek 网络连接。覆盖 GET/HEAD 轮询与故障切换、优雅退出、分段发送的 UTF-8 请求体、TLS 证书校验、上游 `429` 透传，以及上游结束前客户端即可读到第一条 SSE。测试还覆盖响应中断、空闲上游的请求取消、TCP 半关闭和聊天指标。成功时显示 `PASS  Integration verification complete`。
 
 ## 并发对照实验
 

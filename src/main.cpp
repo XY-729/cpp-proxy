@@ -118,7 +118,7 @@ private:
     ProxyMetrics& stats_;
 };
 
-std::string render_metrics(const ProxyMetrics& stats)
+std::string render_metrics(const ProxyMetrics& stats, const DeepSeek& deepseek)
 {
     std::ostringstream out;
 
@@ -133,6 +133,7 @@ std::string render_metrics(const ProxyMetrics& stats)
     write("cpp_proxy_header_timeouts_total", "counter", stats.header_timeouts);
     write("cpp_proxy_backend_attempts_total", "counter", stats.backend_attempts);
     write("cpp_proxy_proxy_502_total", "counter", stats.proxy_bad_gateways);
+    deepseek.write_metrics(out);
     return out.str();
 }
 
@@ -608,7 +609,7 @@ void serve_clients(int listen_fd, const std::vector<Backend>& backends,
                     body = "hello from cpp-proxy\n";
                 } else if (path == "/metrics") {
                     status = "200 OK";
-                    body = render_metrics(metrics);
+                    body = render_metrics(metrics, deepseek);
                     content_type = "text/plain; version=0.0.4; charset=utf-8";
                 } else if (path == "/health") {
                     status = "200 OK";
