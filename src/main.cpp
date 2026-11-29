@@ -6,93 +6,173 @@
 #include <cerrno>
 #include <string>
 #include <sstream>
-
+#include "unique_fd.hpp"
+#include "net.hpp"
+#include <vector>
 #include <cstdio>
 #include <iostream>
+#include <sys/time.h>
+#include <atomic>
+#include <system_error>
+#include <thread>
+#include <charconv>
+#include <cstdint>
+#include <functional>
+#include <string_view>
+#include <pthread.h>
+#include <signal.h>
+#include <cstdlib>
+#include <cstring>
+#include <chrono>
+#include <poll.h>
 
-bool send_all(int fd, const char* data, std::size_t size)
+struct ProxyConfig
 {
-    std::size_t total_sent = 0;
+    std::uint16_t listen_port = 8080;//默认监听端口
+    unsigned worker_count = 4;//默认工作线程数
+    std::vector<Backend> backends{//默认后端服务器列表
+        {"127.0.0.1", 9000},
+        {"127.0.0.1", 9001}
+    };
+};
 
-    while (total_sent < size) {
-        const ssize_t sent = ::send(
-            fd,
-            data + total_sent,
-            size - total_sent,
-            MSG_NOSIGNAL
-        );
+bool parse_number(std::string_view text, unsigned min_value,
+                  unsigned max_value, unsigned& value)
+{
+    //std::string_view 提供一段文本的位置和长度。
+    //text.data() 指向第一个字符，
+    //end指向最后一个字符后面的位置。
+    //from_chars() 在这个范围里读数字，把结果写进 value。
+    const char* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    //from_chars() 允许只读数字开头那一段,遇到字母就停
+    return result.ec == std::errc{} && result.ptr == end
+        && value >= min_value && value <= max_value;
+}
 
-        if (sent == -1) {
-            if (errno == EINTR) {
-                continue;
-            }
+bool parse_config(int argc, char* argv[], ProxyConfig& config)
+{
+    if (argc == 1) {//只输入了 ./build/cpp_proxy，没有参数，使用默认配置
+        return true;
+    }
 
-            std::perror("send");
+    unsigned port = 0;
+    if (argc < 4
+        || !parse_number(argv[1], 1, 65535, port)
+        || !parse_number(argv[2], 1, 64, config.worker_count)) {
+        return false;
+    }
+
+    config.listen_port = static_cast<std::uint16_t>(port);
+    config.backends.clear();
+
+    for (int i = 3; i < argc; ++i) {
+        unsigned backend_port = 0;
+        if (!parse_number(argv[i], 1, 65535, backend_port)
+            || backend_port == config.listen_port) {
             return false;
         }
 
-        if (sent == 0) {
-            std::cerr << "send made no progress\n";
-            return false;
-        }
-
-        total_sent += static_cast<std::size_t>(sent);
+        config.backends.push_back(
+            {"127.0.0.1", static_cast<std::uint16_t>(backend_port)});
     }
 
     return true;
 }
-int connect_to_backend()
+
+std::atomic<std::size_t> next_ticket{0};
+std::atomic<bool> stopping{false};
+
+struct ProxyMetrics
 {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    std::atomic<std::uint64_t> connections{0};
+    std::atomic<std::uint64_t> active_connections{0};
+    std::atomic<std::uint64_t> header_timeouts{0};
+    std::atomic<std::uint64_t> backend_attempts{0};
+    std::atomic<std::uint64_t> proxy_bad_gateways{0};
+};
 
-    if (fd == -1) {
-        std::perror("socket backend");
-        return -1;
+ProxyMetrics metrics;
+
+class ConnectionActivity
+{
+public:
+    explicit ConnectionActivity(ProxyMetrics& stats) : stats_(stats)
+    {
+        stats_.connections.fetch_add(1, std::memory_order_relaxed);
+        stats_.active_connections.fetch_add(1, std::memory_order_relaxed);
     }
 
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(9000);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (::connect(
-            fd,
-            reinterpret_cast<const sockaddr*>(&address),
-            sizeof(address)) == -1) {
-        std::perror("connect backend");
-        ::close(fd);
-        return -1;
+    ~ConnectionActivity()
+    {
+        stats_.active_connections.fetch_sub(1, std::memory_order_relaxed);
     }
 
-    return fd;
+    ConnectionActivity(const ConnectionActivity&) = delete;
+    ConnectionActivity& operator=(const ConnectionActivity&) = delete;
+
+private:
+    ProxyMetrics& stats_;
+};
+
+std::string render_metrics(const ProxyMetrics& stats)
+{
+    std::ostringstream out;
+
+    const auto write = [&out](const char* name, const char* type,
+                              const std::atomic<std::uint64_t>& value) {
+        out << "# TYPE " << name << ' ' << type << '\n'
+            << name << ' ' << value.load(std::memory_order_relaxed) << '\n';
+    };
+
+    write("cpp_proxy_connections_total", "counter", stats.connections);
+    write("cpp_proxy_active_connections", "gauge", stats.active_connections);
+    write("cpp_proxy_header_timeouts_total", "counter", stats.header_timeouts);
+    write("cpp_proxy_backend_attempts_total", "counter", stats.backend_attempts);
+    write("cpp_proxy_proxy_502_total", "counter", stats.proxy_bad_gateways);
+    return out.str();
 }
+
 bool proxy_to_backend(int client_fd,
+                      const Backend& backend_config,
                       const std::string& method,
                       const std::string& backend_target,
                       bool& response_started)
 {
     response_started = false;
 
-    const int backend_fd = connect_to_backend();
+    UniqueFd backend(connect_to_backend(backend_config));
+    const int backend_fd = backend.get();
 
     if (backend_fd == -1) {
         return false;
     }
+    const timeval read_timeout{2, 0};
 
-    std::cout << "Forwarding to 127.0.0.1:9000"
-              << backend_target << std::endl;
+    if (::setsockopt(backend_fd, SOL_SOCKET, SO_RCVTIMEO,
+                    &read_timeout, sizeof(read_timeout)) == -1) {
+        std::perror("setsockopt SO_RCVTIMEO");
+        return false;
+    }//设置 socket 读取超时为 2 秒
+    std::cout << "Forwarding to "
+          << backend_config.host << ':'
+          << backend_config.port
+          << backend_target << std::endl;
 
     std::string backend_request =
         method + " " + backend_target + " HTTP/1.1\r\n";
 
-    backend_request += "Host: 127.0.0.1:9000\r\n";
-    backend_request += "Connection: close\r\n";//请返回响应，然后关闭这条连接
+    backend_request += "Host: ";
+    backend_request += backend_config.host;
+    backend_request += ":";
+    backend_request += std::to_string(backend_config.port);
+    backend_request += "\r\n";
+    backend_request += "Connection: close\r\n";
     backend_request += "\r\n";
 
     if (!send_all(backend_fd,
                   backend_request.data(),
                   backend_request.size())) {
-        ::close(backend_fd);
         return false;
     }
 
@@ -106,14 +186,15 @@ bool proxy_to_backend(int client_fd,
             if (errno == EINTR) {
                 continue;
             }
-
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                std::cerr << "Backend read timed out\n";
+                return false;
+            }//后端超时
             std::perror("recv backend");
-            ::close(backend_fd);
             return false;
         }
 
         if (received == 0) {
-            ::close(backend_fd);
             return response_started;
         }
 
@@ -122,15 +203,27 @@ bool proxy_to_backend(int client_fd,
         if (!send_all(client_fd,
                       buffer,
                       static_cast<std::size_t>(received))) {
-            ::close(backend_fd);
             return false;
         }
     }
 }
-int main()
+
+void serve_clients(int listen_fd, const std::vector<Backend>& backends);
+
+int main(int argc, char* argv[])
 {
+    ProxyConfig config;
+    if (!parse_config(argc, argv, config)) {
+        std::cerr << "Usage: " << argv[0]
+                  << " <listen-port> <workers> <backend-port> [backend-port...]\n"
+                  << "Ports: 1-65535; workers: 1-64. "
+                  << "Backend ports must differ from the listen port.\n";
+        return 1;
+    }
+
     // 1. 创建 IPv4 TCP socket
-    const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    UniqueFd listener(::socket(AF_INET, SOCK_STREAM, 0));
+    const int listen_fd = listener.get();
 
     if (listen_fd == -1) {
         std::perror("socket");
@@ -140,7 +233,7 @@ int main()
     // 2. 准备本地地址
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(8080);
+    address.sin_port = htons(config.listen_port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
     // 3. 把地址绑定到 socket
@@ -148,75 +241,162 @@ int main()
                reinterpret_cast<const sockaddr*>(&address),
                sizeof(address)) == -1) {
         std::perror("bind");
-        ::close(listen_fd);
         return 1;
     }
 
     // 4. 进入监听状态
     if (::listen(listen_fd, 128) == -1) {
         std::perror("listen");
-        ::close(listen_fd);
         return 1;
     }
 
-    std::cout << "Listening on 127.0.0.1:8080\n";
+    std::cout << "Listening on 127.0.0.1:" << config.listen_port << '\n';
+
+    sigset_t stop_signals;
+    ::sigemptyset(&stop_signals);
+    ::sigaddset(&stop_signals, SIGINT);//ctrl+C
+    ::sigaddset(&stop_signals, SIGTERM);//kill pid
+
+    const int mask_error = ::pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
+    //修改当前线程的信号掩码，加入刚才加入的SIGINT和SIGTERM信号，阻止这些信号被当前线程处理
+    if (mask_error != 0) {
+        std::cerr << "pthread_sigmask: " << std::strerror(mask_error) << '\n';
+        return 1;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(config.worker_count);
+
+    for (unsigned i = 0; i < config.worker_count; ++i) {
+        try {
+            workers.emplace_back(serve_clients, listen_fd,
+                                std::cref(config.backends));
+        } catch (const std::system_error& error) {
+            std::cerr << "Could not start worker: " << error.what() << '\n';
+            break;
+        }
+    }
+
+    if (workers.empty()) {
+    return 1;
+    }
+
+    int signal_number = 0;//记录收到哪个信号
+    const int wait_error = ::sigwait(&stop_signals, &signal_number);//阻塞等待 SIGINT 或 SIGTERM 信号
+    if (wait_error != 0) {
+        std::cerr << "sigwait: " << std::strerror(wait_error) << '\n';
+    }
+
+    stopping.store(true);
+    if (::shutdown(listen_fd, SHUT_RDWR) == -1) {
+        std::perror("shutdown listener");
+        std::exit(1);
+    }
+
+    std::cout << "Stopping: finishing current requests" << std::endl;
+
+    for (auto& worker : workers) {
+        worker.join();
+    }
+
+    std::cout << "Proxy stopped" << std::endl;
+    return wait_error == 0 ? 0 : 1;
+}
+
+enum class HeaderRead
+{
+    complete,
+    timeout,
+    failed
+};
+
+HeaderRead read_request_headers(int client_fd, std::string& request)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    char buffer[1024];
 
     while (true) {
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            return HeaderRead::timeout;
+        }
+
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - now);
+        pollfd event{client_fd, POLLIN, 0};
+        const int ready = ::poll(&event, 1, static_cast<int>(remaining.count()));
+
+        if (ready == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            std::perror("poll client");
+            return HeaderRead::failed;
+        }
+        if (ready == 0 || Clock::now() >= deadline) {
+            return HeaderRead::timeout;
+        }
+
+        const ssize_t received =
+            ::recv(client_fd, buffer, sizeof(buffer), MSG_DONTWAIT);
+        if (received == -1) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            std::perror("recv client");
+            return HeaderRead::failed;
+        }
+        if (received == 0) {
+            return HeaderRead::failed;
+        }
+
+        request.append(buffer, static_cast<std::size_t>(received));
+        if (request.size() > 8192) {
+            std::cerr << "Request data too large\n";
+            return HeaderRead::failed;
+        }
+        if (request.find("\r\n\r\n") != std::string::npos) {
+            return HeaderRead::complete;
+        }
+    }
+}
+void serve_clients(int listen_fd, const std::vector<Backend>& backends)
+{
+    while (!stopping.load()) {
         std::cout << "Waiting for a client..." << std::endl;
 
-        const int client_fd = ::accept(listen_fd, nullptr, nullptr);
+        UniqueFd client(::accept(listen_fd, nullptr, nullptr));
+
+        if (stopping.load()) {
+            return;
+        } // 停止监听后，accept 返回，线程根据 stopping 退出。
+
+        const int client_fd = client.get();
 
         if (client_fd == -1) {
             if (errno == EINTR) {
                 continue;
             }
-
             std::perror("accept");
-            ::close(listen_fd);
-            return 1;
+            return;
         }
+        ConnectionActivity activity(metrics);
 
         std::string request;
-        char buffer[1024]{};
-        bool headers_complete = false;
+        const HeaderRead result = read_request_headers(client_fd, request);
 
-        // 累积数据，直到请求头完整
-        while (true) {
-            const ssize_t received =
-                ::recv(client_fd, buffer, sizeof(buffer), 0);
-
-            if (received == -1) {
-                if (errno == EINTR) {
-                    continue;
-                }
-
-                std::perror("recv");
-                break;
-            }
-
-            if (received == 0) {
-                std::cerr << "Connection ended before headers completed\n";
-                break;
-            }
-
-            request.append(
-                buffer,
-                static_cast<std::size_t>(received)
-            );
-
-            // 本阶段给累计数据设置一个简单上限
-            if (request.size() > 8192) {
-                std::cerr << "Request data too large\n";
-                break;
-            }
-
-            if (request.find("\r\n\r\n") != std::string::npos) {
-                headers_complete = true;
-                break;
-            }
+        if (result == HeaderRead::timeout) {
+            metrics.header_timeouts.fetch_add(1, std::memory_order_relaxed);
+            constexpr std::string_view reply =
+                "HTTP/1.1 408 Request Timeout\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n"
+                "\r\n";
+            send_all(client_fd, reply.data(), reply.size());
+            continue;
         }
 
-        if (headers_complete) {
+        if (result == HeaderRead::complete) {
             std::cout << "Received request:\n"
                       << request << std::endl;
 
@@ -237,6 +417,7 @@ int main()
             std::string status;//返回给客户端的内容
             std::string body;
             std::string extra_headers;
+            std::string_view content_type = "text/plain; charset=utf-8";
 
             if (!parsed || (line >> extra) || target.empty() || target[0] != '/') {
                 status = "400 Bad Request";
@@ -255,6 +436,10 @@ int main()
                 if (path == "/") {
                     status = "200 OK";
                     body = "hello from cpp-proxy\n";
+                } else if (path == "/metrics") {
+                    status = "200 OK";
+                    body = render_metrics(metrics);
+                    content_type = "text/plain; version=0.0.4; charset=utf-8";
                 } else if (path == "/health") {
                     status = "200 OK";
                     body = "ok\n";
@@ -267,31 +452,56 @@ int main()
                         backend_target = "/" + backend_target;
                     }
 
+                    // 本次请求从哪台后端开始尝试，fetch_add 返回原来的值然后加一，原子操作
+                    const std::size_t ticket =
+                        next_ticket.fetch_add(1, std::memory_order_relaxed);
+
+                    const std::size_t first_backend = ticket % backends.size();//取模得到后端号
+                    //注意这里的next_ticket是单调增的无符号整数，超出最大值会回绕到0，无需取模写回
+                    bool ok = false;
                     bool response_started = false;
 
-                    const bool ok = proxy_to_backend(
-                        client_fd,
-                        method,
-                        backend_target,
-                        response_started
-                    );
+                    // 每台后端最多尝试一次
+                    for (std::size_t attempt = 0;
+                        attempt < backends.size();
+                        ++attempt) {
+                        const std::size_t index =
+                            (first_backend + attempt) % backends.size();
 
-                    if (ok || response_started) {
-                        ::close(client_fd);
-                        continue;
+                        const Backend& selected_backend = backends[index];
+
+                        std::cout << "Attempt "
+                                << attempt + 1 << '/' << backends.size()
+                                << ": " << selected_backend.host
+                                << ':' << selected_backend.port
+                                << std::endl;
+                        metrics.backend_attempts.fetch_add(1, std::memory_order_relaxed);
+                        ok = proxy_to_backend(
+                            client_fd,
+                            selected_backend,
+                            method,
+                            backend_target,
+                            response_started
+                        );
+
+                        if (ok || response_started) {
+                            break;
+                        }
                     }
 
+                    if (ok || response_started) {
+                        continue;
+                    }
+                    metrics.proxy_bad_gateways.fetch_add(1, std::memory_order_relaxed);
                     status = "502 Bad Gateway";
-                    body = "bad gateway\n"; 
+                    body = "bad gateway\n";
                 } else if (path == "/backend-check") {
-                    const int backend_fd = connect_to_backend();
+                    UniqueFd backend(connect_to_backend(backends.front()));
 
-                    if (backend_fd == -1) {
+                    if (backend.get() == -1) {
                         status = "502 Bad Gateway";
                         body = "cannot connect to backend\n";
                     } else {
-                        ::close(backend_fd);
-
                         status = "200 OK";
                         body = "backend TCP connection succeeded\n";
                     }
@@ -304,7 +514,9 @@ int main()
             std::string response = "HTTP/1.1 ";
             response += status;
             response += "\r\n";
-            response += "Content-Type: text/plain; charset=utf-8\r\n";
+            response += "Content-Type: ";
+            response += content_type;
+            response += "\r\n";
             response += "Content-Length: ";
             response += std::to_string(body.size());
             response += "\r\n";
@@ -321,7 +533,5 @@ int main()
                 std::cerr << "Failed to send response\n";
             }
         }
-
-        ::close(client_fd);
     }
 }
