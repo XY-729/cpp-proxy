@@ -16,6 +16,7 @@
   "max_upstream_retries": 2,
   "inject_stream_usage": true,
   "cors_allow_origin": "*",
+  "ui_dir": "web/dist",
   "models": [
     "deepseek-chat",
     "deepseek-reasoner"

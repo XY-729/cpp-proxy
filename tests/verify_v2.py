@@ -288,7 +288,15 @@ def run_suite(stack, logs):
 
     st, hdrs, _ = http_req(port, "/v1/chat/completions", method="OPTIONS")
     require(st == 204 and hdrs.get("Access-Control-Allow-Origin") == "*", "OPTIONS CORS failed")
-    print("PASS  /v1/models and CORS OPTIONS preflight")
+
+    # 1b. Static Dashboard UI routes & path traversal protection
+    st, hdrs, _ = http_req(port, "/ui")
+    require(st == 302 and hdrs.get("Location") == "/ui/", f"/ui redirect failed: {st} {hdrs}")
+    st, hdrs, ui_html = http_req(port, "/ui/")
+    require(st == 200 and b'<div id="root">' in ui_html, f"/ui/ failed: {st}")
+    st, _, _ = http_req(port, "/ui/../../etc/passwd")
+    require(st in (400, 403), f"Path traversal should be blocked, got {st}")
+    print("PASS  /v1/models, CORS OPTIONS, and /ui static dashboard serving")
 
     # 2. Admin Auth & User CRUD
     st, _, _ = http_req(port, "/admin/users")
@@ -438,6 +446,12 @@ def run_suite(stack, logs):
     stats = json.loads(body)
     require(stats["totals"]["requests"] >= 4, f"Unexpected stats totals: {stats}")
     require(stats["totals"]["cache_hit_tokens"] >= 190, f"Missing cache hit tokens: {stats}")
+
+    st, _, body = http_req(port, "/admin/realtime", headers=admin_hdrs)
+    require(st == 200, f"/admin/realtime failed: {st}")
+    rt = json.loads(body)
+    require("metrics" in rt and "keys" in rt and "users" in rt, f"Incomplete /admin/realtime: {rt}")
+    require(rt["metrics"]["tokens"]["cache_hit"] >= 190, f"Missing realtime cache_hit tokens: {rt}")
 
     st, _, body = http_req(port, "/admin/logs?limit=10&user_id=alice", headers=admin_hdrs)
     require(st == 200, f"/admin/logs failed: {st}")

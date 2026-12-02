@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -524,6 +526,12 @@ struct Reactor::Impl {
             const Json body = {{"object", "list"}, {"data", std::move(models)}};
             return reply(conn, 200, kJson, body.dump());
         }
+        if (req.path == "/ui") {
+            return reply(conn, 302, kPlain, "", "Location: /ui/\r\n");
+        }
+        if (req.path.compare(0, 4, "/ui/") == 0) {
+            return serve_ui_static(conn, req.path.substr(4));
+        }
         if (req.path == "/") {
             return reply(conn, 200, kPlain, "hello from cpp-proxy\n");
         }
@@ -545,6 +553,67 @@ struct Reactor::Impl {
             return start_backend(conn, BackendRoute::proxy, std::move(target));
         }
         return reply(conn, 404, kPlain, "not found\n");
+    }
+
+    bool serve_ui_static(ClientConn& conn, std::string_view rel_path) {
+        if (config.ui_dir.empty()) {
+            return reply(conn, 404, kPlain, "dashboard ui disabled\n");
+        }
+        std::string rel = rel_path.empty() ? "index.html" : std::string(rel_path);
+        if (rel.find("..") != std::string::npos || rel.find('\\') != std::string::npos ||
+            rel.find('\0') != std::string::npos) {
+            return reply(conn, 400, kPlain, "invalid path\n");
+        }
+        std::error_code ec;
+        const std::filesystem::path root = std::filesystem::weakly_canonical(config.ui_dir, ec);
+        if (ec || !std::filesystem::is_directory(root, ec)) {
+            return reply(conn, 404, kPlain, "dashboard ui not built (missing ui_dir)\n");
+        }
+        std::filesystem::path target = std::filesystem::weakly_canonical(root / rel, ec);
+        const std::string root_str = root.string();
+        const std::string target_str = target.string();
+        const bool inside_root =
+            target_str == root_str ||
+            (target_str.size() > root_str.size() &&
+             target_str.compare(0, root_str.size(), root_str) == 0 &&
+             target_str[root_str.size()] == '/');
+        if (ec || !inside_root) {
+            return reply(conn, 403, kPlain, "forbidden\n");
+        }
+        if (!std::filesystem::is_regular_file(target, ec)) {
+            // SPA fallback for client-side routes without file extensions
+            if (rel.find('.') == std::string::npos) {
+                target = root / "index.html";
+            }
+            if (!std::filesystem::is_regular_file(target, ec)) {
+                return reply(conn, 404, kPlain, "not found\n");
+            }
+        }
+        const auto fsize = std::filesystem::file_size(target, ec);
+        if (ec || fsize > 8 * 1024 * 1024) {
+            return reply(conn, 404, kPlain, "file unavailable\n");
+        }
+        std::ifstream in(target, std::ios::binary);
+        if (!in.is_open()) {
+            return reply(conn, 404, kPlain, "not found\n");
+        }
+        std::string content(static_cast<std::size_t>(fsize), '\0');
+        if (fsize > 0 && !in.read(content.data(), static_cast<std::streamsize>(fsize))) {
+            return reply(conn, 500, kPlain, "read error\n");
+        }
+        const std::string ext = target.extension().string();
+        std::string_view mime = "application/octet-stream";
+        if (ext == ".html") mime = "text/html; charset=utf-8";
+        else if (ext == ".js" || ext == ".mjs") mime = "application/javascript; charset=utf-8";
+        else if (ext == ".css") mime = "text/css; charset=utf-8";
+        else if (ext == ".svg") mime = "image/svg+xml";
+        else if (ext == ".json") mime = "application/json; charset=utf-8";
+        else if (ext == ".png") mime = "image/png";
+        else if (ext == ".ico") mime = "image/x-icon";
+        else if (ext == ".woff2") mime = "font/woff2";
+        const std::string extra =
+            ext == ".html" ? "Cache-Control: no-cache\r\n" : "Cache-Control: public, max-age=3600\r\n";
+        return reply(conn, 200, mime, content, extra);
     }
 
     bool route_chat(ClientConn& conn, const HttpRequest& req) {

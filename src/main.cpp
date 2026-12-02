@@ -100,7 +100,7 @@ int main(int argc, char* argv[]) {
     auth.load_users(std::move(users));
 
     Metrics metrics;
-    AdminRouter admin(key_pool, auth, storage_ptr);
+    AdminRouter admin(key_pool, auth, storage_ptr, &metrics);
     std::atomic<std::size_t> next_backend_ticket{0};
     std::atomic<bool> stopping{false};
 

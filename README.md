@@ -30,11 +30,24 @@ flowchart LR
 
 | 接口 | 用途 |
 | --- | --- |
+| `GET /ui/` | 内置可视化控制台（读取 `ui_dir`，默认 `web/dist`，展示实时并发趋势、TTFT 分布、调用记录、Key 池负载与用户配额） |
+| `GET /admin/realtime` | 返回实时活跃连接、DeepSeek In-Flight 并发、TTFT 分桶、结果分布及各 Key / 用户实时状态 |
 | `GET /admin/keys`、`POST /admin/keys`、`PATCH /admin/keys/<id>`、`DELETE /admin/keys/<id>` | 查看（脱敏）/ 热新增 / 启停 / 删除上游 API Key |
 | `GET /admin/users`、`POST /admin/users`、`PATCH /admin/users/<id>`、`DELETE /admin/users/<id>` | 管理用户、签发/轮换虚拟 Key（`rotate_key: true`）、设置并发/RPM/Token 配额 |
 | `GET /admin/stats?since=<unix_ts>` | 按全局、用户、Key、模型维度汇总请求数、Token 与缓存命中统计 |
 | `GET /admin/logs?limit=50&offset=0&user_id=...&key_id=...` | 分页查询调用明细日志（含 TTFT、总耗时、状态与 Token） |
 | `GET /v1/models` | OpenAI 兼容模型列表 |
+
+### 前端可视化界面 (`web/`)
+
+- **开箱即用**：已预构建静态资源在 `web/dist`，启动后端后直接浏览器打开 `http://<服务器地址>:8080/ui/`，在右上角填写 `admin_token` 即可查看实时并发与调用记录（也可点“演示模式”预览）。
+- **本地二次开发**：
+  ```bash
+  cd web
+  pnpm install
+  pnpm dev     # 默认 http://localhost:5173/ui/
+  pnpm build   # 重新生成 web/dist
+  ```
 
 ## 构建
 

@@ -43,6 +43,7 @@ struct ProxyConfig {
     bool inject_stream_usage = true;
 
     std::string cors_allow_origin = "*";
+    std::string ui_dir = "web/dist";
     std::vector<std::string> models{"deepseek-chat", "deepseek-reasoner"};
 };
 

@@ -3,6 +3,7 @@
 #include "auth.hpp"
 #include "crypto.hpp"
 #include "key_pool.hpp"
+#include "metrics.hpp"
 #include "storage.hpp"
 
 #include <algorithm>
@@ -452,8 +453,9 @@ AdminHttpResponse handle_dashboard(KeyPool& pool, Storage* storage, std::string_
 
 } // namespace
 
-AdminRouter::AdminRouter(KeyPool& key_pool, AuthManager& auth, Storage* storage)
-    : key_pool_(key_pool), auth_(auth), storage_(storage)
+AdminRouter::AdminRouter(KeyPool& key_pool, AuthManager& auth, Storage* storage,
+                         const Metrics* metrics)
+    : key_pool_(key_pool), auth_(auth), storage_(storage), metrics_(metrics)
 {
 }
 
@@ -476,6 +478,18 @@ AdminHttpResponse AdminRouter::handle(std::string_view method, std::string_view 
     try {
         const auto resource = url_decode(route.substr(0, slash));
         if (!resource) return bad_request("invalid path encoding");
+        if (slash == route.npos && *resource == "realtime") {
+            if (method != "GET") return method_not_allowed();
+            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            return reply(200, "OK", {
+                {"ts_ms", now_ms},
+                {"storage_enabled", storage_ != nullptr && storage_->is_open()},
+                {"metrics", metrics_ ? metrics_->to_json() : json::object()},
+                {"keys", key_pool_.to_json()},
+                {"users", auth_.users_to_json()},
+            });
+        }
         if (slash == route.npos && (*resource == "stats" || *resource == "logs")) {
             auto* storage = storage_ && storage_->is_open() ? storage_ : nullptr;
             return handle_dashboard(key_pool_, storage, *resource, method, query);

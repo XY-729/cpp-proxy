@@ -356,6 +356,7 @@ std::string reason_phrase(int status) {
         case 201: return "Created";
         case 204: return "No Content";
         case 205: return "Reset Content";
+        case 302: return "Found";
         case 304: return "Not Modified";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";

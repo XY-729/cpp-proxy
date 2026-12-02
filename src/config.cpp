@@ -133,6 +133,9 @@ bool load_json_config(const std::string& path, ProxyConfig& out, bool& explicit_
     if (doc.contains("cors_allow_origin") && doc["cors_allow_origin"].is_string()) {
         out.cors_allow_origin = doc["cors_allow_origin"].get<std::string>();
     }
+    if (doc.contains("ui_dir") && doc["ui_dir"].is_string()) {
+        out.ui_dir = doc["ui_dir"].get<std::string>();
+    }
     if (doc.contains("models") && doc["models"].is_array()) {
         out.models.clear();
         for (const auto& m : doc["models"]) {
@@ -320,6 +323,9 @@ bool load_config(int argc, char* argv[], ProxyConfig& out, std::string& error) {
         if (*db != '\0') {
             out.db_path = db;
         }
+    }
+    if (const char* ui = std::getenv("CPP_PROXY_UI_DIR")) {
+        out.ui_dir = ui;
     }
     parse_bool_env(std::getenv("CPP_PROXY_REQUIRE_AUTH"), out.require_auth);
 

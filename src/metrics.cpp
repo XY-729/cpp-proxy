@@ -132,4 +132,62 @@ std::string Metrics::render_prometheus(bool deepseek_enabled) const {
     return out.str();
 }
 
+nlohmann::json Metrics::to_json() const {
+    static constexpr std::array<const char*,
+                                static_cast<std::size_t>(UpstreamOutcome::count)>
+        kOutcomeLabels{"success",       "upstream_4xx", "upstream_5xx",
+                       "upstream_other","gateway_error","timeout",
+                       "interrupted",   "downstream_error"};
+    static constexpr std::array<const char*, kBucketCount> kBucketLabels{
+        "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60", "180"};
+
+    nlohmann::json outcomes = nlohmann::json::object();
+    for (std::size_t i = 0; i < kOutcomeLabels.size(); ++i) {
+        outcomes[kOutcomeLabels[i]] = deepseek_outcomes[i].load(std::memory_order_relaxed);
+    }
+
+    const auto dur_count = deepseek_duration_count.load(std::memory_order_relaxed);
+    const auto dur_us = deepseek_duration_us_sum.load(std::memory_order_relaxed);
+    const auto ttft_count = deepseek_first_byte_count.load(std::memory_order_relaxed);
+    const auto ttft_us = deepseek_first_byte_us_sum.load(std::memory_order_relaxed);
+
+    nlohmann::json ttft_arr = nlohmann::json::array();
+    std::uint64_t prev = 0;
+    for (std::size_t i = 0; i < kBucketCount; ++i) {
+        const auto cum = ttft_buckets[i].load(std::memory_order_relaxed);
+        const auto delta = cum >= prev ? (cum - prev) : 0;
+        prev = cum;
+        ttft_arr.push_back({{"le", kBucketLabels[i]}, {"cumulative", cum}, {"count", delta}});
+    }
+    const auto inf_cum = ttft_buckets[kBucketCount].load(std::memory_order_relaxed);
+    ttft_arr.push_back(
+        {{"le", "+Inf"}, {"cumulative", inf_cum}, {"count", inf_cum >= prev ? (inf_cum - prev) : 0}});
+
+    return {
+        {"connections_total", connections_total.load(std::memory_order_relaxed)},
+        {"active_connections", active_connections.load(std::memory_order_relaxed)},
+        {"header_timeouts_total", header_timeouts_total.load(std::memory_order_relaxed)},
+        {"deepseek_in_flight", deepseek_in_flight.load(std::memory_order_relaxed)},
+        {"deepseek_retries_total", deepseek_retries_total.load(std::memory_order_relaxed)},
+        {"auth_rejected_total", auth_rejected_total.load(std::memory_order_relaxed)},
+        {"rate_limited_total", rate_limited_total.load(std::memory_order_relaxed)},
+        {"tokens",
+         {{"prompt", tokens_prompt_total.load(std::memory_order_relaxed)},
+          {"completion", tokens_completion_total.load(std::memory_order_relaxed)},
+          {"cache_hit", tokens_cache_hit_total.load(std::memory_order_relaxed)}}},
+        {"outcomes", std::move(outcomes)},
+        {"duration",
+         {{"count", dur_count},
+          {"avg_ms", dur_count > 0 ? (static_cast<double>(dur_us) / 1000.0 /
+                                      static_cast<double>(dur_count))
+                                   : 0.0}}},
+        {"ttft",
+         {{"count", ttft_count},
+          {"avg_ms", ttft_count > 0 ? (static_cast<double>(ttft_us) / 1000.0 /
+                                       static_cast<double>(ttft_count))
+                                    : 0.0},
+          {"buckets", std::move(ttft_arr)}}},
+    };
+}
+
 }  // namespace cpp_proxy

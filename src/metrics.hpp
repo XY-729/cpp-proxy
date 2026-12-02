@@ -7,6 +7,8 @@
 #include <optional>
 #include <string>
 
+#include <nlohmann/json.hpp>
+
 namespace cpp_proxy {
 
 enum class UpstreamOutcome : std::size_t {
@@ -60,6 +62,7 @@ public:
     void observe_tokens(std::int64_t prompt, std::int64_t completion, std::int64_t cache_hit);
 
     std::string render_prometheus(bool deepseek_enabled) const;
+    nlohmann::json to_json() const;
 };
 
 }  // namespace cpp_proxy
