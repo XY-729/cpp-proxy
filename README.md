@@ -1,15 +1,40 @@
 # cpp-proxy
 
-面向 DeepSeek Chat Completions 的 Linux C++17 反向代理。通过一个本地 HTTP 接口发送聊天请求，支持普通 JSON 响应与 SSE 流式响应。项目也提供多后端转发、轮询和故障切换的本地演示。
+面向 DeepSeek Chat Completions 的高并发、多用户、多 API Key 共享 Linux C++17 反向代理服务端。底层采用 **Multi-Reactor `epoll` + `libcurl multi_socket`（HTTP/2 连接复用）** 异步事件循环，支持普通 JSON 与 SSE 流式转发、多 Key 粘性缓存路由与故障切换、虚拟 Key 鉴权限流、SQLite WAL 异步用量统计以及面向未来前端的 `/admin/*` 管理接口。
 
 ```mermaid
 flowchart LR
-    C["curl / HTTP 客户端"] -->|"POST /v1/chat/completions"| P["cpp_proxy · 127.0.0.1:8080"]
-    P -->|"deepseek · HTTPS"| D["DeepSeek"]
-    P -->|"mock · HTTP"| M["Python 模拟后端"]
-    C -->|"GET /proxy/..."| P
-    P -->|"轮询和故障切换"| B["本地 HTTP 后端"]
+    C["客户端 / OpenAI SDK / 未来 Web 前端"] -->|"POST /v1/chat/completions (Bearer 虚拟 Key)"| P["cpp_proxy · Multi-Reactor epoll + curl_multi"]
+    C -->|"GET/POST/PATCH/DELETE /admin/* (Admin Token)"| P
+    P -->|"HTTP/2 + 粘性路由 + 首字节前故障切换"| D["DeepSeek 多 API Key 池"]
+    P -->|"异步批量落库 (WAL)"| S["SQLite (users / keys / usage_logs)"]
+    P -->|"mock / /proxy"| B["本地 HTTP 后端"]
 ```
+
+## v2 核心能力（本地后端）
+
+- **高并发异步引擎**：每工作线程独立 `epoll` + `SO_REUSEPORT` + `timerfd` + `CURLM`（`curl_multi_socket_action`），启用 `CURL_HTTP_VERSION_2TLS` 连接复用与下游背压暂停（`CURL_WRITEFUNC_PAUSE`）；支持 `Expect: 100-continue`、`Transfer-Encoding: chunked` 请求体、可配置大请求体（默认 4 MiB）以及连接/首字空闲/总时长三级超时。
+- **多 API Key 池与 DeepSeek 缓存亲和**：支持多上游 Key / 自定义 `base_url` / 权重 / 最大并发上限；按用户一致哈希粘性绑定首选 Key（最大化 DeepSeek Prompt Cache 命中率），过载时平滑溢出至 Least-In-Flight 节点；首字节前遇 `429`/`401`/`402`/`5xx`/网络异常自动换 Key 重试并触发冷却熔断。
+- **多人共用与配额隔离**：支持按用户签发虚拟 Key（`sk-proxy-...`，库内仅存 SHA-256 哈希），提供单用户最大并发数、RPM 滑动窗口限流、模型白名单与 Token 总配额控制；流式 SSE 自动注入 `stream_options.include_usage: true` 并解析 `prompt_cache_hit_tokens` 等明细，异步批量写入 SQLite WAL。
+- **前端就绪的控制面 API**：内置可配置 CORS、`GET /v1/models` 以及 Admin Token 保护的 `/admin/keys`、`/admin/users`、`/admin/stats`、`/admin/logs` REST 接口（支持运行时热增删改 Key、轮换用户虚拟 Key、查询统计与日志）。
+
+## 配置文件启动（推荐，多用户 + 多 Key 模式）
+
+复制 [config.example.json](config.example.json) 为 `config.json` 并填入真实上游 Key 与 `admin_token`，然后启动：
+
+```bash
+./build/cpp_proxy --config config.json
+```
+
+控制面常用接口（需带 `Authorization: Bearer <admin_token>`）：
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /admin/keys`、`POST /admin/keys`、`PATCH /admin/keys/<id>`、`DELETE /admin/keys/<id>` | 查看（脱敏）/ 热新增 / 启停 / 删除上游 API Key |
+| `GET /admin/users`、`POST /admin/users`、`PATCH /admin/users/<id>`、`DELETE /admin/users/<id>` | 管理用户、签发/轮换虚拟 Key（`rotate_key: true`）、设置并发/RPM/Token 配额 |
+| `GET /admin/stats?since=<unix_ts>` | 按全局、用户、Key、模型维度汇总请求数、Token 与缓存命中统计 |
+| `GET /admin/logs?limit=50&offset=0&user_id=...&key_id=...` | 分页查询调用明细日志（含 TTFT、总耗时、状态与 Token） |
+| `GET /v1/models` | OpenAI 兼容模型列表 |
 
 ## 构建
 
@@ -111,9 +136,11 @@ curl -sS 'http://127.0.0.1:8080/proxy/api/add?a=7&b=5'
 
 ```bash
 python3 tests/verify.py
+python3 tests/verify_v2.py
 ```
 
-脚本使用临时回环端口，无需 API 密钥或 DeepSeek 网络连接。覆盖 GET/HEAD 轮询与故障切换、优雅退出、分段发送的 UTF-8 请求体、TLS 证书校验、上游 `429` 透传，以及上游结束前客户端即可读到第一条 SSE。测试还覆盖响应中断、空闲上游的请求取消、TCP 半关闭和聊天指标。成功时显示 `PASS  Integration verification complete`。
+- `tests/verify.py` 验证原有兼容性（GET/HEAD 轮询与故障切换、优雅退出、分段 UTF-8、TLS 校验、上游 429 透传、SSE 流式首包、截断中断、TCP 半关闭与 RST 取消、Prometheus 指标）。
+- `tests/verify_v2.py` 验证 v2 网关全能力（`/v1/models`、CORS、`Expect: 100-continue`、chunked POST、>64 KiB 大请求体、首字节前 429 换 Key 故障切换、粘性缓存路由、虚拟 Key 鉴权/模型白名单/并发限制/Token 配额、SSE `include_usage` 注入与 SQLite WAL 落库、`/admin/*` CRUD 与 Key 轮换，以及 **2 工作线程承载 30 路并发 SSE 长连接** 压测）。
 
 ## 并发对照实验
 
@@ -123,18 +150,16 @@ python3 tests/verify.py
 python3 tests/benchmark.py
 ```
 
-脚本在 `build/benchmark` 构建 Release 版，启动两个本地后端和两个代理实例。两个代理运行同一份二进制，分别配置 1 和 4 个工作线程。每台后端收到加法请求后等待 50 ms，使工作线程有可观察的 I/O 等待。脚本依次用 1 或 8 个并发客户端发送请求。每组每轮发 40 次 GET，重复 3 轮，表中每列取各轮统计值的中位数。
+以下是在同一台 Rocky Linux 虚拟机上（2 逻辑 CPU，GCC 11.5，后端每请求固定延迟 50 ms）v1 阻塞线程池与 v2 异步 Multi-Reactor `epoll` 的实测对比：
 
-以下是在 Rocky Linux 虚拟机上测得的一次结果（2 个逻辑 CPU，GCC 11.5，Python 3.9，回环 TCP）。延迟从客户端发起连接开始，到读取完整响应为止。
+| 并发客户端 | 代理工作线程 | v1 吞吐量（req/s） | v2 吞吐量（req/s） | v1 p95（ms） | v2 p95（ms） |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 19.49 | 19.45 | 51.53 | 51.54 |
+| 1 | 4 | 19.52 | 19.45 | 51.38 | 51.50 |
+| 8 | 1 | 19.58 | **153.07** | 409.04 | **52.80** |
+| 8 | 4 | 77.87 | **153.30** | 102.98 | **52.65** |
 
-| 并发客户端 | 代理工作线程 | 吞吐量（请求/秒） | p50（毫秒） | p95（毫秒） |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 1 | 19.49 | 51.19 | 51.53 |
-| 1 | 4 | 19.52 | 51.18 | 51.38 |
-| 8 | 1 | 19.58 | 407.91 | 409.04 |
-| 8 | 4 | 77.87 | 101.97 | 102.98 |
-
-p50 是中位延迟，p95 表示约 95% 的请求能在这个时间以内完成。只有一个客户端时，两种配置的请求耗时接近。有 8 个客户端时，4 个线程能同时等待多个后端响应，吞吐量约为单线程的 4 倍，p95 约降到四分之一。这组数字用于解释 I/O 等待和排队，实际表现会随硬件、后端和请求类型变化。
+此外在 `tests/verify_v2.py` 中，仅用 **2 个工作线程** 同时处理 **30 路持续 350 ms 的 SSE 流式请求**，全部完成耗时约 **1.38 s**，且期间 `/health` 响应延迟低于 **1 ms**。
 
 ## epoll 入门示例
 

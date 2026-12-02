@@ -1,17 +1,18 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
 
 #include "unique_fd.hpp"
 
-struct Backend
-{
-    std::string host;//地址
-    std::uint16_t port;//端口
-};
+namespace cpp_proxy {
 
-bool send_all(int fd, const char* data, std::size_t size);
+bool set_nonblocking(int fd);
+bool set_tcp_nodelay(int fd);
+int get_socket_error(int fd);
 
-UniqueFd connect_to_backend(const Backend& config);
+UniqueFd create_listen_socket(const std::string& host, std::uint16_t port, bool reuse_port);
+UniqueFd start_nonblocking_connect(const std::string& host, std::uint16_t port,
+                                   bool& connected_immediately);
+
+}  // namespace cpp_proxy

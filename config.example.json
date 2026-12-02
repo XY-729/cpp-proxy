@@ -1,0 +1,58 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8080,
+  "worker_count": 4,
+  "chat_mode": "deepseek",
+  "upstream_url": "https://api.deepseek.com/chat/completions",
+  "require_auth": true,
+  "admin_token": "change-me-admin-token",
+  "db_path": "./gateway.db",
+  "max_body_bytes": 4194304,
+  "header_timeout_ms": 3000,
+  "body_timeout_ms": 15000,
+  "upstream_connect_timeout_ms": 5000,
+  "upstream_idle_timeout_s": 60,
+  "upstream_total_timeout_s": 300,
+  "max_upstream_retries": 2,
+  "inject_stream_usage": true,
+  "cors_allow_origin": "*",
+  "models": [
+    "deepseek-chat",
+    "deepseek-reasoner"
+  ],
+  "upstream_keys": [
+    {
+      "id": "ds-key-1",
+      "name": "DeepSeek Primary",
+      "base_url": "https://api.deepseek.com/chat/completions",
+      "api_key": "sk-replace-with-key-1",
+      "weight": 2,
+      "max_concurrency": 32,
+      "enabled": true
+    },
+    {
+      "id": "ds-key-2",
+      "name": "DeepSeek Backup",
+      "base_url": "https://api.deepseek.com/chat/completions",
+      "api_key": "sk-replace-with-key-2",
+      "weight": 1,
+      "max_concurrency": 32,
+      "enabled": true
+    }
+  ],
+  "users": [
+    {
+      "id": "user-demo",
+      "name": "Demo User",
+      "api_key": "sk-proxy-demo-replace-me",
+      "enabled": true,
+      "max_concurrency": 8,
+      "rpm_limit": 60,
+      "token_quota": 1000000,
+      "allowed_models": [
+        "deepseek-chat",
+        "deepseek-reasoner"
+      ]
+    }
+  ]
+}
